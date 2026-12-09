@@ -13,6 +13,9 @@
 
 物品名就是 Steam 市场页面网址里 /market/listings/570/ 后面那一段（网址里的 %20 是空格，
 直接写空格或保留 %20 都可以）。
+
+查 CS2 物品时加 --appid 730，例如：
+  python tools/probe_steam_rate.py --appid 730 --item "Fever Case"
 """
 
 from __future__ import annotations
@@ -34,7 +37,11 @@ from pathlib import Path
 ENDPOINT = "https://steamcommunity.com/market/priceoverview/"
 APPID_DOTA2 = 570
 CURRENCY_CNY = 23  # Steam 的币种编号：1=USD，23=CNY
-USER_AGENT = "Mozilla/5.0 (personal price research script)"
+# 如实标明是脚本，不伪装成浏览器（2026-12-09 实测：只要带 Accept-Language，如实的 UA 也能返回 200）
+USER_AGENT = "NetPrice/0.1 (personal research; low-frequency)"
+# 2026-12-09 对照实验：不带 Accept-Language 时 priceoverview 稳定返回 429，带上就返回 200。
+# 详见 docs/design.md D1「更正」。
+ACCEPT_LANGUAGE = "en-US,en;q=0.9"
 REQUEST_TIMEOUT_S = 20
 
 CSV_FIELDS = [
@@ -83,13 +90,17 @@ def parse_body(body: bytes) -> dict:
     return data if isinstance(data, dict) else {}
 
 
-def probe_once(item: str, currency: int) -> ProbeResult:
+def probe_once(item: str, currency: int, appid: int = APPID_DOTA2) -> ProbeResult:
     query = urllib.parse.urlencode(
-        {"appid": APPID_DOTA2, "currency": currency, "market_hash_name": item}
+        {"appid": appid, "currency": currency, "market_hash_name": item}
     )
     req = urllib.request.Request(
         f"{ENDPOINT}?{query}",
-        headers={"User-Agent": USER_AGENT, "Accept-Encoding": "gzip"},
+        headers={
+            "User-Agent": USER_AGENT,
+            "Accept-Language": ACCEPT_LANGUAGE,
+            "Accept-Encoding": "gzip",
+        },
     )
     start = time.monotonic()
     try:
@@ -117,6 +128,8 @@ def probe_once(item: str, currency: int) -> ProbeResult:
         lowest_price=data.get("lowest_price"),
         median_price=data.get("median_price"),
         volume=data.get("volume"),
+        # 物品名不存在（或从没有成交）时，Steam 也返回 {"success": true}，只是没有价格字段
+        error=None if data.get("lowest_price") or data.get("median_price") else "no_price_fields",
     )
 
 
@@ -172,7 +185,7 @@ def run(args: argparse.Namespace) -> int:
         nonlocal seq
         seq += 1
         ts = datetime.now(timezone.utc)
-        r = probe_once(args.item, args.currency)
+        r = probe_once(args.item, args.currency, args.appid)
         log.write(phase, interval_s, seq, ts, r)
         print(f"[{ts.astimezone():%H:%M:%S}] #{seq} {phase} every {interval_s}s -> {fmt(r)}", flush=True)
         return r
@@ -229,6 +242,7 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
     p = argparse.ArgumentParser(description="测量 Steam priceoverview 在当前网络下的可用请求频率")
     p.add_argument("--item", required=True,
                    help="物品的 market_hash_name（Steam 市场网址里 /570/ 后面那一段）")
+    p.add_argument("--appid", type=int, default=APPID_DOTA2, help="游戏 appid，默认 570（Dota 2）；730 是 CS2")
     p.add_argument("--currency", type=int, default=CURRENCY_CNY, help="Steam 币种编号，默认 23（人民币）")
     p.add_argument("--intervals", type=lambda s: [int(x) for x in s.split(",")], default=[60, 30, 15],
                    help="要依次测试的请求间隔（秒），逗号分隔，从慢到快。默认 60,30,15")
@@ -250,4 +264,9 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 
 
 if __name__ == "__main__":
+    # Windows 中文系统的控制台或重定向输出默认是 GBK，GBK 里没有「¥」（U+00A5），
+    # 直接 print 会抛出 UnicodeEncodeError，脚本在第一次拿到人民币价格时就会退出（2026-12-09 实测）。
+    # 控制台里无法显示的字符用 ? 代替；CSV 用 UTF-8 写入，不受影响。
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors="replace")
     sys.exit(run(parse_args(sys.argv[1:])))
